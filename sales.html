@@ -198,8 +198,8 @@ tr.row-clickable:hover{background:var(--sf2);}
     <div class="view active" id="view-dashboard">
       <div class="grid-5" style="margin-bottom:16px;">
         <div class="stat-card"><div class="stat-label">전체 인원</div><div class="stat-val" id="d-total">-</div><div id="d-total-breakdown" style="font-size:10px;color:var(--muted);margin-top:3px;"></div></div>
-        <div class="stat-card clickable" onclick="showStatDetail('new')" style="background:#e5f7ee;"><div class="stat-label" style="color:var(--good);">이번달 위촉</div><div class="stat-val" id="d-new" style="color:var(--good);">-</div></div>
-        <div class="stat-card danger clickable" onclick="showStatDetail('out')"><div class="stat-label">이번달 해촉</div><div class="stat-val" id="d-out">-</div></div>
+        <div class="stat-card clickable" onclick="showStatDetail(_statCardType.new)" style="background:#e5f7ee;"><div class="stat-label" style="color:var(--good);" id="d-new-label">이번달 위촉</div><div class="stat-val" id="d-new" style="color:var(--good);">-</div><div id="d-new-sub" style="font-size:10px;color:var(--muted);margin-top:3px;"></div></div>
+        <div class="stat-card danger clickable" onclick="showStatDetail(_statCardType.out)"><div class="stat-label" id="d-out-label">이번달 해촉</div><div class="stat-val" id="d-out">-</div><div id="d-out-sub" style="font-size:10px;color:var(--muted);margin-top:3px;"></div></div>
         <div class="stat-card clickable" onclick="showStatDetail('cumNew')" style="background:#e5f7ee;"><div class="stat-label" style="color:var(--good);">누적 위촉 <span id="d-cum-label-new" style="font-size:10px;"></span></div><div class="stat-val" id="d-new-cum" style="color:var(--good);">-</div></div>
         <div class="stat-card danger clickable" onclick="showStatDetail('cumOut')"><div class="stat-label">누적 해촉 <span id="d-cum-label-out" style="font-size:10px;"></span></div><div class="stat-val" id="d-out-cum">-</div></div>
       </div>
@@ -1387,6 +1387,7 @@ function renderDashboard(){
   document.getElementById('d-cum-label-new').textContent = '('+cumLabel+')';
   document.getElementById('d-cum-label-out').textContent = '('+cumLabel+')';
   _statLists = { declined:declinedIds, improved:improvedIds, new:newIds, out:outIds, termCandidate:termCandidateIds, terminatedAll:terminatedIds, cumNew:cumNewIds, cumOut:cumOutIds };
+  applyOfficialTopCards();
 
   // On-going Engagement: 서베이 응답이 새로 저장될 때마다 +1
   // Reach Point: 전화·문자·만남(컨택메모)·서베이응답 전부 개별 +1
@@ -2414,10 +2415,59 @@ function goOrgFiltered(level, name, type){
 }
 
 var _statLists = { declined:[], improved:[], new:[], out:[], termCandidate:[], terminatedAll:[], cumNew:[], cumOut:[] };
+var _statCardType = {new:'new', out:'out'};
+var _statOfficial = {};   // 본사 마감 숫자 (시장지표) — 명단 수와 다르면 모달에 차이 안내
+/* 상단 카드 = 시장지표(본사 마감) 최신월 숫자와 연동.
+   숫자는 본사 마감 값, 카드를 누르면 같은 달의 대시보드 명단이 뜨고, 명단 수가 다르면 차이를 알려줌.
+   아직 마감 안 된 이번 달(실시간)은 카드 아래 작은 줄로 따로 보여줌 */
+function applyOfficialTopCards(){
+  var ks=Object.keys(marketKpi||{}).filter(function(k){ return /^\d{6}$/.test(k) && marketKpi[k] && marketKpi[k].hcE!=null; }).sort();
+  if(!ks.length || !document.getElementById('d-new')) return;
+  var L=ks[ks.length-1], P=ks.length>1?ks[ks.length-2]:null, R=marketKpi[L];
+  var lab=L.slice(2,4)+'.'+L.slice(4);
+  var ids=Object.keys(people);
+  var mNew=ids.filter(function(id){ return String(people[id].joinDate||'').slice(0,6)===L; });
+  var mOut=ids.filter(function(id){ var p=people[id]; return p.terminated && String(p.terminatedAt||'').replace(/-/g,'').slice(0,6)===L; });
+  _statLists.mNew=mNew; _statLists.mOut=mOut;
+  _statCardType={new:'mNew', out:'mOut'};
+  var cumHire=0, cumTerm=0; ks.forEach(function(k){ if(k>=CUM_STAT_START_YM && k<=L){ cumHire+=Number(marketKpi[k].hire||0); cumTerm+=Number(marketKpi[k].term||0); } });
+  _statOfficial={mNew:R.hire, mOut:R.term, cumNew:cumHire, cumOut:cumTerm, _ym:L};
+  function nh(n){ return '<span style="font-size:14px;font-weight:700;color:'+(n>0?'var(--good)':(n<0?'var(--danger)':'var(--muted)'))+';">'+(n>0?'+':(n<0?'':'±'))+n+'</span>'; }
+  var diff = P && marketKpi[P].hcE!=null ? R.hcE-marketKpi[P].hcE : null;
+  var tEl=document.getElementById('d-total');
+  var liveM=tEl.innerHTML.match(/\(Live \d+\)/);
+  tEl.innerHTML = R.hcE+(diff!=null?' '+nh(diff):'')+(liveM?' <span style="font-size:14px;font-weight:600;color:#8a5a00;">'+liveM[0]+'</span>':'');
+  var bd=document.getElementById('d-total-breakdown');
+  var links=bd.innerHTML.split('<br>')[0]; if(/^시작|마감<\/b>/.test(links)) links='';
+  bd.innerHTML=(links?links+'<br>':'')+'<b>'+lab+' 마감</b> eFSR 재적 · 전월 대비 '+(diff!=null?(diff>0?'+':'')+diff+'명':'-')+' · 명단 '+(ids.length-ids.filter(function(id){return people[id].terminated;}).length)+'명';
+  document.getElementById('d-new').textContent=R.hire!=null?R.hire:'-';
+  document.getElementById('d-out').textContent=R.term!=null?R.term:'-';
+  document.getElementById('d-new-label').innerHTML='위촉 <span style="font-size:10px;">('+lab+' 마감)</span>';
+  document.getElementById('d-out-label').innerHTML='해촉 <span style="font-size:10px;">('+lab+' 마감)</span>';
+  var now=new Date(), cur=yyyymm(now.getFullYear(), now.getMonth());
+  var live=function(k,label){ return cur>L ? '<span style="cursor:pointer;text-decoration:underline;" onclick="event.stopPropagation();showStatDetail(\''+k+'\')">'+Number(cur.slice(4))+'월 진행 중 '+(_statLists[k]||[]).length+'명</span>' : ''; };
+  document.getElementById('d-new-sub').innerHTML=live('new');
+  document.getElementById('d-out-sub').innerHTML=live('out');
+  document.getElementById('d-new-cum').textContent=cumHire;
+  document.getElementById('d-out-cum').textContent=cumTerm;
+  var cl=CUM_STAT_START_YM.slice(2,4)+'.'+CUM_STAT_START_YM.slice(4)+'~'+lab;
+  document.getElementById('d-cum-label-new').textContent='('+cl+')';
+  document.getElementById('d-cum-label-out').textContent='('+cl+')';
+}
+function _statGapNote(type, n){
+  var o=_statOfficial[type]; if(o==null || o===n) return '';
+  var lab=_statOfficial._ym? _statOfficial._ym.slice(2,4)+'.'+_statOfficial._ym.slice(4):'';
+  var isOut=(type==='mOut'||type==='cumOut');
+  return '<div style="background:#fff6ea;border:1px solid #f4a340;border-radius:8px;padding:8px 10px;font-size:11.5px;margin-bottom:8px;line-height:1.6;">'
+    +'본사 마감 <b>'+o+'명</b> · 대시보드 명단 <b>'+n+'명</b> (차이 '+(o-n>0?'+':'')+(o-n)+')<br>'
+    +(isOut? '명단에서 아직 <b>해촉 처리</b>가 안 된 인원이 있을 수 있어요. 프로필에서 해촉 처리하면 맞춰져요.'
+           : '위촉일자가 '+lab+'인 인원이 명단에 아직 없을 수 있어요. 다음 엑셀 업로드 때 반영돼요.')
+    +'</div>';
+}
 var CUM_STAT_START_YM = '202608'; // 누적 위촉·해촉 집계 시작월 = rFM 활동 시작월. 바꾸려면 이 값만 수정
 function showStatDetail(type){
   var ids = _statLists[type]||[];
-  var titleMap = { declined:'📉 지표하락인원', improved:'📈 지표상승인원', new:'🆕 이번달 위촉', out:'👋 이번달 해촉', termCandidate:'⚠️ 소통불가자', terminatedAll:'🚫 해촉자', cumNew:'🆕 누적 위촉 ('+CUM_STAT_START_YM.slice(0,4)+'.'+CUM_STAT_START_YM.slice(4,6)+'~)', cumOut:'👋 누적 해촉 ('+CUM_STAT_START_YM.slice(0,4)+'.'+CUM_STAT_START_YM.slice(4,6)+'~)'};
+  var titleMap = { mNew:'🆕 위촉 ('+(_statOfficial._ym||'').slice(2,4)+'.'+(_statOfficial._ym||'').slice(4)+' 마감)', mOut:'👋 해촉 ('+(_statOfficial._ym||'').slice(2,4)+'.'+(_statOfficial._ym||'').slice(4)+' 마감)', declined:'📉 지표하락인원', improved:'📈 지표상승인원', new:'🆕 이번달 위촉', out:'👋 이번달 해촉', termCandidate:'⚠️ 소통불가자', terminatedAll:'🚫 해촉자', cumNew:'🆕 누적 위촉 ('+CUM_STAT_START_YM.slice(0,4)+'.'+CUM_STAT_START_YM.slice(4,6)+'~)', cumOut:'👋 누적 해촉 ('+CUM_STAT_START_YM.slice(0,4)+'.'+CUM_STAT_START_YM.slice(4,6)+'~)'};
   var overlay=document.createElement('div');
   overlay.className='modal-overlay';
   overlay.onclick=function(e){ if(e.target===overlay) overlay.remove(); };
@@ -2443,6 +2493,7 @@ function showStatDetail(type){
         +'</div>';
     }).join('');
   }
+  listHtml = _statGapNote(type, ids.length) + listHtml;
   box.innerHTML = '<button class="modal-close" onclick="this.closest(\'.modal-overlay\').remove()">✕</button>'
     +'<div class="card-title">'+titleMap[type]+' ('+ids.length+'명)</div>'
     +((type==='terminatedAll'||type==='termCandidate'||type==='out'||type==='cumOut')&&ids.length ? '<button class="btn" style="font-size:11px;padding:5px 10px;margin-bottom:8px;" onclick="exportTerminatedListExcel()">📥 해촉·소통불가 명단 엑셀</button>' : '')
@@ -7048,6 +7099,7 @@ var MK_ROWS = [
 ];
 var _mkCharts={};
 function renderMarket(){
+  try{ if(typeof _statLists!=='undefined' && document.getElementById('d-total') && Object.keys(people||{}).length) applyOfficialTopCards(); }catch(e){}
   var wrap=document.getElementById('market-table'); if(!wrap) return;
   var keys=Object.keys(marketKpi||{}).filter(function(k){return /^\d{6}$/.test(k);}).sort();
   var nSel=document.getElementById('mk-range'); var n=nSel?Number(nSel.value):12;
