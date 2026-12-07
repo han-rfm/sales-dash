@@ -1186,6 +1186,7 @@ function boot(){
     }
     var now=new Date(); calYear=now.getFullYear(); calMonth=now.getMonth();
     initUploadPeriod();
+    try{ migrateHqNames(); }catch(e){ console.warn(e); }
     renderAll();
     loadMarketKpi(); loadMarketMemo();
   }).catch(function(e){ console.error(e); showToast('데이터 로딩 실패'); });
@@ -4156,7 +4157,7 @@ function saveManualPerson(){
   var data = {};
   MANUAL_PERSON_FIELDS.forEach(function(k){ data[k] = (document.getElementById('mp-'+k).value||'').trim(); });
   MANUAL_PERSON_DATE_FIELDS.forEach(function(k){ data[k] = inputToD8(document.getElementById('mp-'+k).value); });
-  var hb = getManualHqBranch(); data.hq = hb.hq; data.branch = hb.branch;
+  var hb = getManualHqBranch(); data.hq = normHqName(hb.hq); data.branch = hb.branch;
   data.phone = data.phone.replace(/[^0-9]/g,'');
   if(!id){ showToast('사번을 입력해주세요.'); return; }
   if(/[.#$\/\[\]]/.test(id)){ showToast('사번에 사용할 수 없는 문자가 있어요.'); return; }
@@ -6801,7 +6802,7 @@ function handleExcelUpload(){
       var THOUSAND_UNIT_FIELDS = ['avgMip','avgSp','perMip','perSp'];
       var batchPeople={}, batchSnap={}, updated=[], added=[], skipped=0;
       var existingHq={}, existingBr={};
-      Object.keys(people).forEach(function(id){ var p=people[id]; if(p.hq) existingHq[p.hq]=1; if(p.hq&&p.branch) existingBr[p.hq+'|'+p.branch]=1; });
+      Object.keys(people).forEach(function(id){ var p=people[id]; var h=normHqName(p.hq); if(h) existingHq[h]=1; if(h&&p.branch) existingBr[h+'|'+p.branch]=1; });
       var newHq={}, newBr={};
       rows.slice(layout.dataStart).forEach(function(row){
         if(!row) return;
@@ -6814,6 +6815,7 @@ function handleExcelUpload(){
         });
         f.empId=id;
         if(f.phone) f.phone=String(f.phone).replace(/[^0-9]/g,'');
+        if(f.hq) f.hq=normHqName(f.hq);
         // rFM 면담 칸은 참고용으로만 저장 (소통불가 등 대시보드 상태는 rFM이 직접 관리 → 자동으로 덮지 않음)
         if(f.rfmInterview!==undefined){ f.rfmInterviewExcel=f.rfmInterview; delete f.rfmInterview; }
         // 빈 칸은 기존 값을 지우지 않도록 제외
@@ -7590,6 +7592,37 @@ function renderMkMemoStrip(){
     +'</div>';
 }
 function _mkEsc(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
+
+
+/* ---------- 본부명 통일 (2026-12) ----------
+   "중앙6" / "중앙6본부" / "중앙 6 본부"처럼 같은 본부가 다른 이름으로 들어와 조직도에 따로 뜨는 문제 → 모두 "OO숫자본부"로 통일.
+   로드할 때 한 번 자동 정리(people·월별 스냅샷의 본부명 + 담당 MD 설정 이전) */
+function normHqName(h){
+  var s=String(h==null?'':h).replace(/\s+/g,'');
+  if(!s) return s;
+  if(/\d$/.test(s)) s+='본부';          // 중앙6 → 중앙6본부
+  return s;
+}
+function migrateHqNames(){
+  var pPatch={}, snapPatch={}, renamed={};
+  Object.keys(people).forEach(function(id){ var p=people[id]; if(!p||!p.hq) return; var n=normHqName(p.hq);
+    if(n!==p.hq){ pPatch[id+'/hq']=n; renamed[p.hq]=n; } });
+  Object.keys(snapshots||{}).forEach(function(ym){ var sp=snapshots[ym]||{}; Object.keys(sp).forEach(function(id){ var r=sp[id]; if(r&&r.hq){ var n=normHqName(r.hq); if(n!==r.hq){ (snapPatch[ym]=snapPatch[ym]||{})[id+'/hq']=n; renamed[r.hq]=n; } } }); });
+  var omChanged=false;
+  if(orgMap && orgMap.hq){ Object.keys(orgMap.hq).forEach(function(h){ var n=normHqName(h); if(n===h) return;
+    var src=orgMap.hq[h], dst=orgMap.hq[n];
+    if(!dst || !omName(dst)) orgMap.hq[n]=src;   // 이전 이름에 설정된 담당 MD를 새 이름으로 옮김
+    delete orgMap.hq[h]; omChanged=true; renamed[h]=n; }); }
+  if(!Object.keys(pPatch).length && !Object.keys(snapPatch).length && !omChanged) return;
+  Object.keys(pPatch).forEach(function(k){ people[k.split('/')[0]].hq=pPatch[k]; });
+  Object.keys(snapPatch).forEach(function(ym){ Object.keys(snapPatch[ym]).forEach(function(k){ snapshots[ym][k.split('/')[0]].hq=snapPatch[ym][k]; }); });
+  var J=function(u,b,m){ return fetch(FB_URL+ROOT+u,{method:m||'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}); };
+  var calls=[]; if(Object.keys(pPatch).length) calls.push(J('/people.json',pPatch));
+  Object.keys(snapPatch).forEach(function(ym){ calls.push(J('/snapshots/'+ym+'.json',snapPatch[ym])); });
+  if(omChanged) calls.push(J('/orgMap.json',orgMap,'PUT'));
+  Promise.all(calls).then(function(){ showToast('본부명 통일: '+Object.keys(renamed).map(function(k){return k+'→'+renamed[k];}).join(', ')); }).catch(function(){});
+  if(typeof _orgMonthlyMetricAvgCache!=='undefined') _orgMonthlyMetricAvgCache={};
+}
 
 /* ---------- 지난 업로드 기록(월별 스냅샷) 관리 ---------- */
 function renderUploadHistory(){
