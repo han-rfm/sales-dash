@@ -555,7 +555,8 @@ tr.row-clickable:hover{background:var(--sf2);}
         <div id="upload-status" style="font-size:12px;color:var(--muted);margin-top:10px;"></div>
         <p style="font-size:11px;color:var(--muted);margin-top:10px;line-height:1.6;">열 순서가 바뀐 새 양식도 헤더(본부·지점·사번·이름…)로 자동 인식해요. 사번 기준으로 <b>기존 인원은 업데이트, 없는 사번만 신규 추가</b>되고 메모·서베이·컨택·수기입력·담당 MD/AM 설정은 그대로 유지돼요.</p>
         <div style="border-top:1px dashed var(--bd);margin-top:12px;padding-top:12px;">
-          <button class="btn" style="font-size:12px;" onclick="openBadUploadCleanup()">🧹 잘못 올라간 데이터 찾기 (사번이 숫자가 아닌 레코드)</button>
+          <button class="btn" style="font-size:12px;" onclick="openBadUploadCleanup()">🧹 잘못 올라간 데이터 찾기 (열 밀림으로 생긴 가짜 인원)</button>
+          <button class="btn" style="font-size:12px;margin-left:6px;" onclick="openDuplicateMerge()">🔗 중복 인원 찾기·병합</button>
           <div id="cleanup-status" style="font-size:12px;color:var(--muted);margin-top:8px;"></div>
         </div>
       </div>
@@ -6621,7 +6622,17 @@ function detectExcelLayout(rows){
   });
   return { headerRow:hIdx, dataStart: hIdx + (twoRow?2:1), map:map };
 }
-function _resolveEmpId(raw){
+var _aliasIdx=null;
+function _buildAliasIdx(){
+  _aliasIdx={byAlt:{}, byNamePhone:{}};
+  Object.keys(people).forEach(function(id){
+    var p=people[id]||{};
+    (p.altIds||[]).concat(p.empNo?[p.empNo]:[], p.empId&&p.empId!==id?[p.empId]:[]).forEach(function(a){
+      var u=String(a).replace(/^0+/,''); if(u) _aliasIdx.byAlt[u]=id; });
+    var np=_nmKey(p.name)+'|'+_phKey(p.phone); if(_phKey(p.phone)) _aliasIdx.byNamePhone[np]=id;
+  });
+}
+function _resolveEmpId(raw, name, phone){
   var s=String(raw==null?'':raw).trim();
   if(!/^\d+$/.test(s)) return null;           // 숫자 사번이 아니면 무시 (이름이 사번 자리에 들어오는 사고 방지)
   if(people[s]) return s;
@@ -6629,6 +6640,10 @@ function _resolveEmpId(raw){
   if(people[pad]) return pad;
   var unpad=s.replace(/^0+/,'');
   if(people[unpad]) return unpad;
+  if(!_aliasIdx) _buildAliasIdx();
+  if(_aliasIdx.byAlt[unpad]) return _aliasIdx.byAlt[unpad];          // 병합 때 기록된 다른 사번
+  var np=_nmKey(name)+'|'+_phKey(phone);
+  if(_phKey(phone) && _aliasIdx.byNamePhone[np]) return _aliasIdx.byNamePhone[np]; // 이름+휴대폰 같은 기존 인원
   return pad;
 }
 var _pendingUpload=null;
@@ -6658,6 +6673,7 @@ function handleExcelUpload(){
       if(layout.map && (layout.map.empId===undefined || layout.map.name===undefined || layout.map.hq===undefined || layout.map.branch===undefined)){
         statusEl.textContent='헤더에서 본부/지점/사번/이름 열을 찾지 못했어요. 파일 양식을 확인해주세요.'; return;
       }
+      _aliasIdx=null;
       var THOUSAND_UNIT_FIELDS = ['avgMip','avgSp','perMip','perSp'];
       var batchPeople={}, batchSnap={}, updated=[], added=[], skipped=0;
       var existingHq={}, existingBr={};
@@ -6666,7 +6682,7 @@ function handleExcelUpload(){
       rows.slice(layout.dataStart).forEach(function(row){
         if(!row) return;
         var f=getRowFields(row);
-        var id=_resolveEmpId(f.empId);
+        var id=_resolveEmpId(f.empId, f.name, f.phone);
         if(!id || !String(f.name||'').trim()){ if(row.some(function(c){return c!==''&&c!=null;})) skipped++; return; }
         THOUSAND_UNIT_FIELDS.forEach(function(key){
           var v=f[key];
@@ -6741,7 +6757,9 @@ function findBadUploadRecords(){
   var bad=[];
   Object.keys(people).forEach(function(id){
     var p=people[id]||{};
-    if(/^\d+$/.test(id) || p.manualEntry) return;
+    // 열이 밀려 들어온 흔적: 키가 숫자가 아님 / 지점 칸에 사번(숫자) / 이름 칸에 직책(FSR 등)
+    var shifted = /^\d{6,}$/.test(String(p.branch||'').trim()) || /^(FSR|FM|SFM|AM|BM|MGR)$/i.test(String(p.name||'').trim());
+    if((/^\d+$/.test(id) && !shifted) || p.manualEntry) return;
     if(_hasLinkedData(id)) return;
     bad.push(id);
   });
@@ -6776,6 +6794,118 @@ function runBadUploadCleanup(){
     showToast('정리 완료: '+bad.length+'개');
     renderAll();
   }).catch(function(err){ document.getElementById('cleanup-status').textContent='정리 실패: '+err; });
+}
+
+
+/* ---------- 중복 인원 병합 (2026-12) ----------
+   같은 사람이 서로 다른 키(사번 형식 차이·수기 등록 등)로 두 번 들어간 경우를 찾아 하나로 합침.
+   판단: 이름이 같고 + (휴대폰 뒤 8자리 일치 또는 본부·지점 일치). 이름만 같은 경우는 체크 해제 상태로 보여줌.
+   남기는 쪽: 메모·서베이·컨택이 붙은 레코드(없으면 최신 엑셀 사번 키). 엑셀 값은 최신으로, 메모·수기 입력은 유지. */
+function _nmKey(s){ return String(s||'').replace(/\s+/g,''); }
+function _phKey(s){ var d=String(s||'').replace(/[^0-9]/g,''); return d.length>=8 ? d.slice(-8) : ''; }
+function _hqKey(s){ return String(s||'').replace(/\s+/g,'').replace(/본부$/,'').toUpperCase(); }
+function _brKey(s){ return String(s||'').replace(/\s+/g,'').replace(/지점$/,'').toUpperCase(); }
+function _linkCount(id){
+  var n=0; [contacts,notes,surveyResponses].forEach(function(o){ if(o && o[id]) n+=Object.keys(o[id]).length; }); return n;
+}
+function findDuplicatePeople(){
+  var groups={}, badSet={}; findBadUploadRecords().forEach(function(id){ badSet[id]=1; });
+  Object.keys(people).forEach(function(id){ if(badSet[id]) return; var p=people[id]||{}; var k=_nmKey(p.name); if(!k) return; (groups[k]=groups[k]||[]).push(id); });
+  var pairs=[];
+  Object.keys(groups).forEach(function(k){
+    var ids=groups[k]; if(ids.length<2) return;
+    for(var i=0;i<ids.length;i++) for(var j=i+1;j<ids.length;j++){
+      var a=people[ids[i]], b=people[ids[j]];
+      var pa=_phKey(a.phone), pb=_phKey(b.phone);
+      var phoneSame = pa && pb && pa===pb, phoneDiff = pa && pb && pa!==pb;
+      var hqSame = _hqKey(a.hq) && _hqKey(a.hq)===_hqKey(b.hq);
+      var brSame = _brKey(a.branch) && _brKey(a.branch)===_brKey(b.branch);
+      var reason = phoneSame ? '휴대폰 일치' : (hqSame&&brSame ? '본부·지점 일치' : (brSame ? '지점 일치' : (hqSame ? '본부 일치' : '이름만 일치')));
+      var auto = phoneSame || (!phoneDiff && (brSame || hqSame));
+      if(phoneDiff && !brSame) continue; // 휴대폰이 다르고 지점도 다르면 동명이인
+      // 남길 쪽 결정
+      var la=_linkCount(ids[i]), lb=_linkCount(ids[j]);
+      var keep, drop;
+      if(la!==lb){ keep = la>lb?ids[i]:ids[j]; }
+      else if(!!a.manualEntry!==!!b.manualEntry){ keep = a.manualEntry?ids[i]:ids[j]; }
+      else { keep = /^\d{8}$/.test(ids[i]) ? ids[i] : ids[j]; }
+      drop = keep===ids[i]?ids[j]:ids[i];
+      pairs.push({keep:keep, drop:drop, reason:reason, auto:auto});
+    }
+  });
+  // 한 레코드가 여러 쌍에 끼면 첫 쌍만
+  var used={}; return pairs.filter(function(p){ if(used[p.keep]||used[p.drop]) return false; used[p.keep]=used[p.drop]=1; return true; });
+}
+var _dupPairs=[];
+function openDuplicateMerge(){
+  var el=document.getElementById('cleanup-status');
+  var bad=findBadUploadRecords();
+  _dupPairs=findDuplicatePeople();
+  var total=Object.keys(people).length;
+  var html='<div style="background:var(--bg2,#f6f8fc);border:1px solid var(--bd);border-radius:10px;padding:12px;color:var(--text);">'
+    +'<div style="font-weight:800;margin-bottom:6px;">현재 등록 레코드 '+total+'개</div>'
+    +'<div>· 사번이 숫자가 아닌 잘못된 레코드: <b>'+bad.length+'개</b>'+(bad.length?' → 먼저 "🧹 잘못 올라간 데이터 찾기"로 삭제하세요':'')+'</div>'
+    +'<div>· 같은 사람으로 보이는 중복: <b>'+_dupPairs.length+'쌍</b> (병합 시 '+_dupPairs.filter(function(p){return p.auto;}).length+'명 감소, 체크된 것만)</div>';
+  if(_dupPairs.length){
+    html+='<div style="max-height:320px;overflow:auto;margin-top:8px;border-top:1px solid var(--bd);">'
+      +'<table style="width:100%;font-size:11.5px;border-collapse:collapse;"><tr style="color:var(--muted);text-align:left;"><th></th><th>이름</th><th>남길 레코드</th><th>합칠 레코드</th><th>근거</th></tr>';
+    _dupPairs.forEach(function(p,i){
+      var k=people[p.keep], d=people[p.drop];
+      html+='<tr style="border-top:1px solid var(--bd);"><td><input type="checkbox" id="dup-'+i+'" '+(p.auto?'checked':'')+'></td>'
+        +'<td>'+_escD(k.name)+'</td>'
+        +'<td>'+_escD(p.keep)+'<br><span style="color:var(--muted)">'+_escD(k.hq||'-')+' · '+_escD(k.branch||'-')+(_linkCount(p.keep)?' · 기록 '+_linkCount(p.keep)+'건':'')+'</span></td>'
+        +'<td>'+_escD(p.drop)+'<br><span style="color:var(--muted)">'+_escD(d.hq||'-')+' · '+_escD(d.branch||'-')+(_linkCount(p.drop)?' · 기록 '+_linkCount(p.drop)+'건':'')+'</span></td>'
+        +'<td style="color:'+(p.auto?'var(--text)':'#b26a00')+'">'+p.reason+'</td></tr>';
+    });
+    html+='</table></div>'
+      +'<div style="font-size:11px;color:var(--muted);margin:8px 0;">"이름만 일치"는 동명이인일 수 있어 체크 해제돼 있어요. 맞으면 체크하세요. 합칠 레코드의 메모·서베이·컨택·스냅샷은 남길 레코드로 옮겨져요.</div>'
+      +'<button class="btn primary" onclick="runDuplicateMerge()">체크한 중복 병합</button>';
+  }
+  html+='</div>';
+  el.innerHTML=html;
+}
+function _escD(s){ return String(s==null?'':s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];}); }
+function runDuplicateMerge(){
+  var sel=_dupPairs.filter(function(p,i){ var c=document.getElementById('dup-'+i); return c&&c.checked; });
+  if(!sel.length){ showToast('선택된 중복이 없어요.'); return; }
+  if(!confirm(sel.length+'쌍을 병합할까요? 되돌릴 수 없어요. (먼저 설정 > 전체 백업 다운로드 권장)')) return;
+  var pPatch={}, snapPatch={}, linkPatch={contacts:{},notes:{},surveyResponses:{}};
+  var linkObjs={contacts:contacts,notes:notes,surveyResponses:surveyResponses};
+  var latestKey=Object.keys(snapshots).sort().pop();
+  sel.forEach(function(p){
+    var k=people[p.keep]||{}, d=people[p.drop]||{};
+    // 엑셀에서 온 값(가장 최근 스냅샷에 있는 쪽)을 우선, 메모·수기 필드는 기존 유지
+    var dNewer = latestKey && snapshots[latestKey] && snapshots[latestKey][p.drop] && !(snapshots[latestKey][p.keep]);
+    var merged = dNewer ? Object.assign({}, d, k, snapshots[latestKey][p.drop]) : Object.assign({}, d, k);
+    var alt=(k.altIds||[]).concat(d.altIds||[],[p.drop]).filter(function(v,i,a){return a.indexOf(v)===i && v!==p.keep;});
+    merged.altIds=alt;
+    if(/^\d+$/.test(p.drop) && !/^\d+$/.test(merged.empNo||'')) merged.empNo=p.drop;
+    pPatch[p.keep]=merged; pPatch[p.drop]=null;
+    Object.keys(snapshots).forEach(function(ym){
+      var s=snapshots[ym]; if(!s || s[p.drop]===undefined) return;
+      snapPatch[ym]=snapPatch[ym]||{};
+      if(s[p.keep]===undefined) snapPatch[ym][p.keep]=s[p.drop];
+      snapPatch[ym][p.drop]=null;
+    });
+    Object.keys(linkObjs).forEach(function(n){
+      var o=linkObjs[n]; if(!o || !o[p.drop]) return;
+      linkPatch[n][p.drop]=null;
+      linkPatch[n][p.keep]=Object.assign({}, o[p.keep]||{}, o[p.drop]);
+    });
+  });
+  var J=function(u,b){ return fetch(FB_URL+ROOT+u,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}); };
+  var calls=[J('/people.json',pPatch)];
+  Object.keys(snapPatch).forEach(function(ym){ calls.push(J('/snapshots/'+ym+'.json',snapPatch[ym])); });
+  Object.keys(linkPatch).forEach(function(n){ if(Object.keys(linkPatch[n]).length) calls.push(J('/'+n+'.json',linkPatch[n])); });
+  Promise.all(calls).then(function(res){
+    if(res.some(function(r){return !r.ok;})) throw new Error('Firebase 응답 오류');
+    Object.keys(pPatch).forEach(function(id){ if(pPatch[id]===null) delete people[id]; else people[id]=pPatch[id]; });
+    Object.keys(snapPatch).forEach(function(ym){ Object.keys(snapPatch[ym]).forEach(function(id){ if(snapPatch[ym][id]===null) delete snapshots[ym][id]; else snapshots[ym][id]=snapPatch[ym][id]; }); });
+    Object.keys(linkPatch).forEach(function(n){ Object.keys(linkPatch[n]).forEach(function(id){ if(linkPatch[n][id]===null) delete linkObjs[n][id]; else linkObjs[n][id]=linkPatch[n][id]; }); });
+    _orgMonthlyMetricAvgCache = {};
+    showToast('병합 완료: '+sel.length+'쌍');
+    renderAll(); openDuplicateMerge();
+  }).catch(function(err){ showToast('병합 실패: '+err); });
 }
 
 /* ---------- 지난 업로드 기록(월별 스냅샷) 관리 ---------- */
